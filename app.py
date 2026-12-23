@@ -17,7 +17,30 @@ st.markdown('<div class="hero"><h1>✂️ VIRALCUT AI</h1><p>Turn your authorize
 st.write("")
 
 def valid_youtube(url):
-    return bool(re.match(r"^(https?://)?(www\\.)?(youtube\\.com/watch\\?v=|youtu\\.be/|youtube\\.com/shorts/)[\\w-]{6,}", url.strip()))
+    """Accept standard YouTube watch, short-link, Shorts, and embed URLs."""
+    from urllib.parse import urlparse, parse_qs
+    raw = url.strip()
+    if not raw:
+        return False
+    if "://" not in raw:
+        raw = "https://" + raw
+    try:
+        parsed = urlparse(raw)
+        host = (parsed.netloc or "").lower().split(":")[0]
+        if host in ("youtu.be", "www.youtu.be"):
+            video_id = parsed.path.strip("/").split("/")[0]
+        elif host in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"):
+            if parsed.path == "/watch":
+                video_id = parse_qs(parsed.query).get("v", [""])[0]
+            elif parsed.path.startswith(("/shorts/", "/embed/", "/live/")):
+                video_id = parsed.path.split("/")[2] if len(parsed.path.split("/")) > 2 else ""
+            else:
+                return False
+        else:
+            return False
+        return bool(re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id))
+    except Exception:
+        return False
 
 def run(cmd):
     p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
