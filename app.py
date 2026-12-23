@@ -1,165 +1,238 @@
-import os, re, math, subprocess, tempfile, zipfile
+import re
+import subprocess
+import tempfile
+import zipfile
 from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+import requests
 import streamlit as st
 
-st.set_page_config(page_title="VIRALCUT AI", page_icon="✂️", layout="centered")
+st.set_page_config(page_title="VIRALCUT AI 2.0", page_icon="✂️", layout="centered")
 
 st.markdown("""
 <style>
-.block-container {max-width: 850px; padding-top: 1.2rem; padding-bottom: 3rem;}
-.hero {padding: 1.2rem; border-radius: 18px; background: linear-gradient(135deg,#101827,#263b58); color:white;}
-.small {color:#9aa4b2;font-size:.88rem}
-div.stButton>button {width:100%; border-radius:12px; min-height:2.8rem;}
+.block-container {max-width: 900px; padding-top: 1rem; padding-bottom: 3rem;}
+.hero {padding: 1.35rem; border-radius: 20px; background:linear-gradient(135deg,#111827,#243b5a); color:white;}
+div.stButton>button, div.stDownloadButton>button {width:100%; border-radius:12px; min-height:2.8rem;}
+.note {font-size:.88rem; color:#9ca3af;}
 </style>
 """, unsafe_allow_html=True)
 
-st.markdown('<div class="hero"><h1>✂️ VIRALCUT AI</h1><p>Turn your authorized long videos into vertical clips.</p><p class="small">Mobile-friendly • 9:16 • MP4 export</p></div>', unsafe_allow_html=True)
-st.write("")
+st.markdown("""
+<div class="hero">
+<h1>✂️ VIRALCUT AI 2.0</h1>
+<p>YouTube link analysis + authorized video clipping</p>
+<p class="note">Mobile-friendly • 9:16 • MP4 • multi-clip export</p>
+</div>
+""", unsafe_allow_html=True)
 
-def valid_youtube(url):
-    """Accept standard YouTube watch, short-link, Shorts, and embed URLs."""
-    from urllib.parse import urlparse, parse_qs
-    raw = url.strip()
+def parse_youtube_url(url: str):
+    raw = (url or "").strip()
     if not raw:
-        return False
+        return None
     if "://" not in raw:
         raw = "https://" + raw
     try:
-        parsed = urlparse(raw)
-        host = (parsed.netloc or "").lower().split(":")[0]
-        if host in ("youtu.be", "www.youtu.be"):
-            video_id = parsed.path.strip("/").split("/")[0]
-        elif host in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"):
-            if parsed.path == "/watch":
-                video_id = parse_qs(parsed.query).get("v", [""])[0]
-            elif parsed.path.startswith(("/shorts/", "/embed/", "/live/")):
-                video_id = parsed.path.split("/")[2] if len(parsed.path.split("/")) > 2 else ""
-            else:
-                return False
-        else:
-            return False
-        return bool(re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id))
+        p = urlparse(raw)
+        host = (p.netloc or "").lower().split(":")[0]
+        vid = ""
+        if host in {"youtu.be", "www.youtu.be"}:
+            vid = p.path.strip("/").split("/")[0]
+        elif host in {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}:
+            if p.path == "/watch":
+                vid = parse_qs(p.query).get("v", [""])[0]
+            elif p.path.startswith(("/shorts/", "/embed/", "/live/")):
+                parts = p.path.strip("/").split("/")
+                vid = parts[1] if len(parts) > 1 else ""
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+            return vid
     except Exception:
-        return False
+        pass
+    return None
 
-def run(cmd):
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if p.returncode != 0:
-        raise RuntimeError(p.stderr[-2500:])
-    return p
+def get_youtube_metadata(video_id):
+    endpoint = "https://www.youtube.com/oembed"
+    response = requests.get(
+        endpoint,
+        params={"url": f"https://www.youtube.com/watch?v={video_id}", "format": "json"},
+        timeout=15,
+        headers={"User-Agent": "VIRALCUT-AI/2.0"}
+    )
+    response.raise_for_status()
+    data = response.json()
+    return data.get("title", "YouTube video"), data.get("author_name", "Unknown creator"), data.get("thumbnail_url")
 
-def get_duration(path):
-    p = run(["ffprobe","-v","error","-show_entries","format=duration","-of","default=noprint_wrappers=1:nokey=1",str(path)])
-    return float(p.stdout.strip())
+def run_cmd(cmd):
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if result.returncode:
+        raise RuntimeError(result.stderr[-1800:] or "Media processing command failed.")
+    return result.stdout.strip()
 
-def transcript_highlights(path, clip_len, max_clips):
+def media_duration(path):
+    out = run_cmd([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(path)
+    ])
+    return float(out)
+
+def choose_highlights(video_path, clip_seconds, number_of_clips):
+    """Optional transcript-based suggestions. Falls back to evenly spaced segments."""
     try:
         from faster_whisper import WhisperModel
         model = WhisperModel("tiny", device="cpu", compute_type="int8")
-        segments, _ = model.transcribe(str(path), vad_filter=True)
-        rows = []
-        for s in segments:
-            txt = (s.text or "").strip()
-            if not txt:
-                continue
-            # Simple language-neutral heuristic: prefer expressive/complete phrases.
-            words = re.findall(r"\w+", txt)
-            score = min(len(words), 22) + min(len(txt), 130) / 15
-            if "?" in txt or "!" in txt:
-                score += 3
-            rows.append((max(0, s.start), max(s.end, s.start + 1), score, txt))
-        if not rows:
-            return []
+        segments, _ = model.transcribe(str(video_path), vad_filter=True)
         candidates = []
-        for i, (start, end, score, txt) in enumerate(rows):
-            center = (start + end) / 2
-            stt = max(0, center - clip_len/2)
-            candidates.append((stt, score, txt))
+        for seg in segments:
+            text = (seg.text or "").strip()
+            if not text:
+                continue
+            words = re.findall(r"\w+", text)
+            score = min(len(words), 24) + min(len(text), 140) / 18
+            if "?" in text or "!" in text:
+                score += 2.5
+            center = (float(seg.start) + float(seg.end)) / 2
+            start = max(0, center - clip_seconds / 2)
+            candidates.append((start, score, text))
         candidates.sort(key=lambda x: x[1], reverse=True)
         chosen = []
-        for start, score, txt in candidates:
-            if all(abs(start - old[0]) >= clip_len * 0.8 for old in chosen):
-                chosen.append((start, score, txt))
-            if len(chosen) >= max_clips:
+        for item in candidates:
+            if all(abs(item[0] - prev[0]) > clip_seconds * 0.85 for prev in chosen):
+                chosen.append(item)
+            if len(chosen) >= number_of_clips:
                 break
-        return sorted(chosen)
-    except Exception as e:
-        st.warning("Automatic transcript analysis was unavailable. Using evenly spaced clip suggestions instead.")
-        return []
+        return sorted(chosen, key=lambda x: x[0]), "Transcript-based suggestions"
+    except Exception:
+        return [], "Transcript model unavailable; using evenly spaced suggestions"
 
-def make_clip(src, out, start, length):
-    # Center-crop to 9:16, scale to 1080x1920, preserve audio.
-    vf = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
-    run(["ffmpeg","-y","-ss",str(start),"-i",str(src),"-t",str(length),
-         "-vf",vf,"-c:v","libx264","-preset","veryfast","-crf","23",
-         "-c:a","aac","-b:a","128k","-movflags","+faststart",str(out)])
+def render_clip(source, destination, start, length, output_size):
+    # Center crop to a 9:16 frame, then scale to output dimensions.
+    width, height = output_size
+    vf = (
+        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},setsar=1"
+    )
+    run_cmd([
+        "ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", str(source),
+        "-t", f"{length:.3f}", "-vf", vf,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+        str(destination)
+    ])
 
-st.subheader("1. Add your YouTube link")
-yt_url = st.text_input("YouTube URL (reference only)", placeholder="https://youtu.be/your-video-id")
-if yt_url:
-    if valid_youtube(yt_url):
-        st.success("YouTube link recognized.")
-        st.caption("For copyright and YouTube Terms compliance, this app does not download or rip YouTube videos. Upload a video file you own or have permission to edit.")
+st.subheader("1. Paste a YouTube link")
+youtube_url = st.text_input("YouTube URL", placeholder="https://youtu.be/XXXXXXXXXXX")
+video_id = parse_youtube_url(youtube_url)
+
+if youtube_url:
+    if not video_id:
+        st.error("That URL does not look like a supported YouTube video link.")
     else:
-        st.error("Please enter a valid YouTube watch, youtu.be, or Shorts link.")
+        st.success("YouTube link recognized.")
+        if st.button("🔎 Read video information"):
+            try:
+                with st.spinner("Reading public video information..."):
+                    title, creator, thumbnail = get_youtube_metadata(video_id)
+                st.session_state["yt_meta"] = {"title": title, "creator": creator, "thumbnail": thumbnail}
+            except Exception as exc:
+                st.warning("Could not read video information. The video may be private, restricted, unavailable, or the service may be temporarily blocked.")
+        meta = st.session_state.get("yt_meta")
+        if meta:
+            st.markdown(f"**Video:** {meta['title']}")
+            st.caption(f"Channel: {meta['creator']}")
+        st.info(
+            "The YouTube link is used to identify the video and show public metadata. "
+            "YouTube's official API does not provide the original MP4 file for arbitrary videos. "
+            "For clipping, provide the original file that you own or have permission to edit."
+        )
 
-st.subheader("2. Upload the video file")
-uploaded = st.file_uploader("Choose an authorized video file", type=["mp4","mov","mkv","webm"])
-clip_len = st.slider("Clip length (seconds)", 15, 60, 30)
-max_clips = st.slider("Number of clips", 1, 8, 4)
-st.caption("Tip: For a YouTube video you own, use YouTube Studio's official download option when available, then upload that file here.")
+st.subheader("2. Add the authorized video source")
+uploaded = st.file_uploader(
+    "Upload the original video file",
+    type=["mp4", "mov", "mkv", "webm"],
+    help="Use your own video or a file you have permission to edit."
+)
+st.caption("For your own channel, use the download/export option available in YouTube Studio, then upload that file here.")
 
-if st.button("✨ Find highlights and create 9:16 clips", type="primary", disabled=uploaded is None):
-    work = Path(tempfile.mkdtemp(prefix="viralcut_"))
-    src = work / uploaded.name
-    src.write_bytes(uploaded.getbuffer())
+st.subheader("3. Clip settings")
+col1, col2 = st.columns(2)
+with col1:
+    clip_seconds = st.slider("Clip length", min_value=15, max_value=60, value=30, step=5)
+with col2:
+    clip_count = st.slider("Number of clips", min_value=1, max_value=8, value=4)
+resolution = st.selectbox("Vertical quality", ["1080 × 1920", "720 × 1280"], index=0)
+use_transcript = st.checkbox("Use speech transcript to suggest highlights (slower)", value=True)
+
+if st.button("✨ Analyze and create vertical clips", type="primary", disabled=(uploaded is None)):
+    workdir = Path(tempfile.mkdtemp(prefix="viralcut2_"))
+    source = workdir / uploaded.name
+    source.write_bytes(uploaded.getbuffer())
     try:
-        duration = get_duration(src)
-        if duration <= 0:
-            st.error("Could not read video duration.")
-            st.stop()
-        if duration < clip_len:
-            st.error(f"Video is shorter than the selected {clip_len}-second clip length.")
+        with st.spinner("Checking video file..."):
+            duration = media_duration(source)
+        if duration < clip_seconds:
+            st.error(f"This video is {duration:.1f} seconds long. Choose a shorter clip length.")
             st.stop()
 
-        with st.spinner("Analyzing video and preparing clip suggestions..."):
-            picks = transcript_highlights(src, clip_len, max_clips)
-            if not picks:
-                # Evenly distributed fallback; not a claim of semantic AI detection.
-                count = min(max_clips, max(1, int(duration // clip_len)))
-                picks = []
-                for i in range(count):
-                    start = max(0, min(duration-clip_len, (duration-clip_len) * (i+0.5) / count))
-                    picks.append((start, 0, "Suggested segment"))
+        suggestions = []
+        method = "Evenly spaced suggestions"
+        if use_transcript:
+            with st.spinner("Analyzing speech. The first run may take longer while the small speech model loads..."):
+                suggestions, method = choose_highlights(source, clip_seconds, clip_count)
 
-            outdir = work / "clips"
-            outdir.mkdir()
-            made = []
-            progress = st.progress(0)
-            for i, item in enumerate(picks, 1):
-                start, score, label = item
-                out = outdir / f"viralcut_clip_{i:02d}.mp4"
-                make_clip(src, out, start, min(clip_len, duration-start))
-                made.append(out)
-                progress.progress(i/len(picks))
+        if not suggestions:
+            count = min(clip_count, max(1, int(duration // clip_seconds)))
+            for i in range(count):
+                start = (duration - clip_seconds) * (i + 0.5) / count
+                suggestions.append((max(0, start), 0, "Suggested segment"))
 
-        st.success(f"Created {len(made)} vertical clips.")
-        for i, path in enumerate(made, 1):
-            st.markdown(f"**Clip {i}**")
+        outdir = workdir / "clips"
+        outdir.mkdir()
+        w, h = (1080, 1920) if resolution.startswith("1080") else (720, 1280)
+        progress = st.progress(0)
+        outputs = []
+        for i, (start, score, excerpt) in enumerate(suggestions, start=1):
+            start = min(max(0, start), max(0, duration - clip_seconds))
+            target = outdir / f"viralcut_clip_{i:02d}.mp4"
+            with st.spinner(f"Rendering clip {i} of {len(suggestions)}..."):
+                render_clip(source, target, start, min(clip_seconds, duration - start), (w, h))
+            outputs.append((target, start, excerpt))
+            progress.progress(i / len(suggestions))
+
+        st.success(f"Created {len(outputs)} vertical clips.")
+        st.caption(f"Suggestion method: {method}. These are candidate moments, not guaranteed viral predictions.")
+        for i, (path, start, excerpt) in enumerate(outputs, start=1):
+            st.markdown(f"**Clip {i} · starts at {int(start//60):02d}:{int(start%60):02d}**")
+            if excerpt and excerpt != "Suggested segment":
+                st.caption(excerpt[:220])
             st.video(str(path))
-            st.download_button(f"⬇️ Download Clip {i}", path.read_bytes(), file_name=path.name, mime="video/mp4", key=f"dl{i}")
+            st.download_button(
+                f"⬇️ Download clip {i}", path.read_bytes(),
+                file_name=path.name, mime="video/mp4", key=f"clip_download_{i}"
+            )
 
-        bundle = work / "VIRALCUT_AI_clips.zip"
-        with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as z:
-            for p in made:
-                z.write(p, p.name)
-        st.download_button("⬇️ Download all clips (ZIP)", bundle.read_bytes(),
-                           file_name="VIRALCUT_AI_clips.zip", mime="application/zip")
-    except Exception as e:
-        st.error(f"Processing failed: {e}")
-        st.info("Try a smaller MP4 file or a shorter video. The hosting server must have FFmpeg installed.")
+        archive = workdir / "VIRALCUT_AI_Clips.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+            for path, _, _ in outputs:
+                zf.write(path, path.name)
+        st.download_button(
+            "⬇️ Download all clips (ZIP)", archive.read_bytes(),
+            file_name="VIRALCUT_AI_Clips.zip", mime="application/zip"
+        )
+    except Exception as exc:
+        st.error(f"Processing error: {exc}")
+        st.info("Try a shorter MP4 file. Free hosting may have CPU, memory, runtime, and upload limits.")
 
-with st.expander("How highlight selection works"):
-    st.write("When faster-whisper is available, the app transcribes speech and ranks candidate moments using simple text heuristics. This is a starter highlight detector, not a guaranteed viral predictor. If transcription is unavailable, it creates evenly spaced suggestions.")
+with st.expander("What this version can and cannot do"):
+    st.write(
+        "- Reads public YouTube metadata when available.\n"
+        "- Processes an uploaded authorized source file into vertical MP4 clips.\n"
+        "- Can use a small speech model to suggest candidate moments; this is a basic heuristic, not a true viral prediction model.\n"
+        "- Uses a centered 9:16 crop. Automatic face tracking and animated captions are not included in this version.\n"
+        "- Does not download or extract video files from YouTube URLs."
+    )
 with st.expander("Privacy and copyright"):
-    st.write("Uploaded videos are processed in the running app's temporary workspace. Do not upload private videos or content you do not own or have permission to edit. Streamlit-hosted apps have resource and upload limits.")
+    st.write(
+        "Only upload videos you own or have permission to edit. Uploaded files are handled in the app's temporary runtime workspace. "
+        "Do not upload private or sensitive footage. Community Cloud has resource limits and may restart or clear temporary files."
+    )

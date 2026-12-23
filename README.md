@@ -1,26 +1,29 @@
-# VIRALCUT AI
+# VIRALCUT AI 2.0
 
-A mobile-friendly Streamlit starter app that turns an **authorized video file** into 9:16 MP4 clips. A YouTube URL is accepted as a reference, but the app intentionally does not download/rip YouTube videos.
+Mobile-friendly Streamlit app with:
+- YouTube URL validation and public metadata lookup via YouTube oEmbed
+- Upload of an authorized original video file
+- Optional speech-transcript-based highlight suggestions (faster-whisper tiny)
+- Center-cropped 9:16 MP4 rendering with FFmpeg
+- Individual MP4 downloads and ZIP export
+
+## Important YouTube limitation
+A YouTube URL or the official YouTube Data API does not provide the original MP4 file for arbitrary public videos. This app intentionally does not rip/download YouTube videos. For your own content, use the official download/export option available in YouTube Studio, then upload the authorized source file.
 
 ## Run locally
 1. Install Python 3.10 or 3.11.
-2. Install FFmpeg and ensure `ffmpeg` and `ffprobe` are on PATH.
-3. In this folder run:
+2. Install FFmpeg and ensure `ffmpeg` and `ffprobe` are available on PATH.
+3. In this folder:
    ```bash
    pip install -r requirements.txt
    streamlit run app.py
    ```
-4. Open the local URL shown by Streamlit. For phone testing, put phone and computer on the same Wi-Fi and open the network URL shown by Streamlit.
 
-## Deploy free-first on Streamlit Community Cloud
-1. Create a GitHub repository and upload `app.py`, `requirements.txt`, and `packages.txt`.
-2. Open https://share.streamlit.io/ and deploy the repository with `app.py` as the entry point.
-3. Open the deployed app on your Android browser.
+## Deploy to Streamlit Community Cloud
+1. Upload `app.py`, `requirements.txt`, and `packages.txt` to a GitHub repository.
+2. Deploy the repository at https://share.streamlit.io/
+3. Set `app.py` as the main file.
+4. After updates, commit changes to GitHub and restart/reboot the app if needed.
 
-Free hosting has CPU, memory, file-size, and sleep limits. Large videos may fail or take a long time. Start with short MP4 files.
-
-## Important
-- Paste the YouTube URL for reference, then upload the corresponding video file that you own or are authorized to edit.
-- For your own YouTube upload, use YouTube Studio's official download option where available.
-- Do not use this app to download or redistribute other creators' copyrighted videos without permission.
-- The highlight detector is a basic prototype, not a guarantee of viral performance.
+## Free hosting notes
+Speech model installation and processing can be slow on free CPU. Large files may exceed hosting limits. If Whisper cannot load, the app falls back to evenly spaced segments. This is a starter system, not a guarantee of viral performance.
